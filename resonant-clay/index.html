@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Resonant clay</title>
+<meta name="claude:search" content="A bright, minimal, sound-reactive 3D WebGL piece: glossy cobalt letters float in a pale studio, casting soft shadows, while liquid droplets orbit and merge into them with the music. Each word melts into the next. Play the built-in generative track, load an audio file or use a microphone, and type your own words. Raymarched liquid kinetic typography.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=Rubik:wght@800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#e9e5de;--ink:#16161a;--dim:#8a857d;--acc:#2a45f0}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 Inter,system-ui,sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+header{position:fixed;top:22px;left:26px;right:26px;display:flex;justify-content:space-between;pointer-events:none;transition:opacity .6s}
+h1{margin:0;font:500 13px Inter,sans-serif}
+#src{color:var(--dim)}
+#ui{position:fixed;left:26px;right:26px;bottom:18px;display:flex;flex-wrap:wrap;align-items:center;gap:0 22px;transition:opacity .6s}
+body.hide #ui,body.hide header{opacity:0;pointer-events:none}
+button,label.btn{font:500 13px Inter,sans-serif;color:var(--dim);background:none;border:0;padding:0;min-height:44px;display:inline-flex;align-items:center;cursor:pointer;white-space:nowrap;transition:color .2s}
+button:hover,label.btn:hover{color:var(--ink)}
+button.on{color:var(--acc)}
+button:focus-visible,label.btn:focus-within,input:focus-visible{outline:1px solid var(--ink);outline-offset:4px}
+#words{flex:0 1 300px;height:32px;font:400 16px Inter,sans-serif;color:var(--ink);background:none;border:0;border-bottom:1px solid #cfc9bf;padding:0 2px}
+#words:focus{border-color:var(--ink);outline:none}
+.sp{flex:1 1 0}
+input[type=range]{width:90px;accent-color:var(--acc);height:44px}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+#hint{position:fixed;left:0;right:0;bottom:84px;color:var(--dim);text-align:center;pointer-events:none;transition:opacity .8s}
+#toast{position:fixed;left:50%;top:22px;transform:translateX(-50%);max-width:min(460px,70%);opacity:0;transition:opacity .3s;pointer-events:none;text-align:center}
+#toast.show{opacity:1}
+#drop{position:fixed;inset:14px;border:1px solid var(--ink);display:none;place-items:center;background:rgba(233,229,222,.7)}
+body.drag #drop{display:grid}
+@media(max-width:640px){#ui{left:16px;right:16px;gap:0 16px}header{left:16px;right:16px}#words{flex-basis:100%;order:-1}.sp{display:none}#hint{bottom:130px}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Glossy 3D letters and liquid droplets reacting to sound"></canvas>
+<header><h1>Resonant clay</h1><div id="src">idle</div></header>
+<div id="hint">Loading…</div>
+<div id="toast" role="status"></div>
+<div id="drop">Drop an audio file</div>
+<div id="ui">
+  <button id="bGen" title="Built-in generative soundtrack (Space)">Play</button>
+  <label class="btn" title="Play an audio file from your device">File<input id="file" type="file" accept="audio/*"></label>
+  <button id="bMic" title="Use your microphone">Mic</button>
+  <input id="words" aria-label="Words, separated by commas" spellcheck="false" autocomplete="off">
+  <input id="sens" type="range" min="0.3" max="2" step="0.05" value="1" aria-label="Sensitivity" title="Sensitivity">
+  <span class="sp"></span>
+  <button id="bNext" title="Next word (→)">Next</button>
+  <button id="bFull" title="Full screen">Full screen</button>
+  <button id="bHide" title="Hide controls (H)">Hide</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script>
+{
+const DEFAULT_WORDS = ['transaction', 'defines', 'outcome', '…'];
+const $ = id => document.getElementById(id);
+const hint = $('hint'), toastEl = $('toast');
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const motion = reduce ? 0.35 : 1;
+let toastT;
+function toast(msg) { toastEl.textContent = msg; toastEl.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove('show'), 4200); }
+
+let store = {};
+try { store = JSON.parse(localStorage.getItem('resonant-clay') || '{}'); } catch (e) {}
+const hot = window.claude?.hot;
+const state = { words: store.words ?? DEFAULT_WORDS.join(', '), sens: store.sens ?? 1 };
+function save() { try { localStorage.setItem('resonant-clay', JSON.stringify(state)); } catch (e) {} }
+hot?.snapshot?.(() => ({ ...state }));
+
+if (!window.THREE) hint.textContent = 'The 3D library could not load. Check your connection and reload.';
+else { const boot = d => start(Object.assign(state, d || {})); hot?.ready ? hot.ready(boot) : boot(hot?.data); }
+
+function start() {
+  $('words').value = state.words;
+  $('sens').value = state.sens;
+
+  /* ---------- signed distance field of a word (Felzenszwalb EDT) ---------- */
+  const MW = 1024, MH = 256, RANGE = 40;
+  const mCan = document.createElement('canvas'); mCan.width = MW; mCan.height = MH;
+  const mCtx = mCan.getContext('2d', { willReadFrequently: true });
+  const INF = 1e20;
+  const fBuf = new Float64Array(MW), dBuf = new Float64Array(MW), vBuf = new Int32Array(MW), zBuf = new Float64Array(MW + 1);
+  function edt1d(n) {
+    let k = 0; vBuf[0] = 0; zBuf[0] = -INF; zBuf[1] = INF;
+    for (let q = 1; q < n; q++) {
+      let s = ((fBuf[q] + q * q) - (fBuf[vBuf[k]] + vBuf[k] * vBuf[k])) / (2 * q - 2 * vBuf[k]);
+      while (s <= zBuf[k]) { k--; s = ((fBuf[q] + q * q) - (fBuf[vBuf[k]] + vBuf[k] * vBuf[k])) / (2 * q - 2 * vBuf[k]); }
+      k++; vBuf[k] = q; zBuf[k] = s; zBuf[k + 1] = INF;
+    }
+    k = 0;
+    for (let q = 0; q < n; q++) { while (zBuf[k + 1] < q) k++; dBuf[q] = (q - vBuf[k]) * (q - vBuf[k]) + fBuf[vBuf[k]]; }
+  }
+  function edt(g) {
+    for (let x = 0; x < MW; x++) { for (let y = 0; y < MH; y++) fBuf[y] = g[y * MW + x]; edt1d(MH); for (let y = 0; y < MH; y++) g[y * MW + x] = dBuf[y]; }
+    for (let y = 0; y < MH; y++) { for (let x = 0; x < MW; x++) fBuf[x] = g[y * MW + x]; edt1d(MW); for (let x = 0; x < MW; x++) g[y * MW + x] = dBuf[x]; }
+  }
+  const gOut = new Float64Array(MW * MH), gIn = new Float64Array(MW * MH);
+  function makeSDF(text, data) {
+    mCtx.clearRect(0, 0, MW, MH);
+    let fs = 150;
+    mCtx.font = `800 ${fs}px Rubik, sans-serif`;
+    const tw = mCtx.measureText(text).width;
+    if (tw > MW * 0.84) fs = Math.floor(fs * MW * 0.84 / tw);
+    mCtx.font = `800 ${fs}px Rubik, sans-serif`;
+    mCtx.textAlign = 'center'; mCtx.textBaseline = 'middle'; mCtx.fillStyle = '#000';
+    mCtx.fillText(text, MW / 2, MH / 2 + fs * 0.05);
+    const px = mCtx.getImageData(0, 0, MW, MH).data;
+    for (let i = 0; i < MW * MH; i++) { const inside = px[i * 4 + 3] > 127; gOut[i] = inside ? 0 : INF; gIn[i] = inside ? INF : 0; }
+    edt(gOut); edt(gIn);
+    for (let i = 0; i < MW * MH; i++) {
+      const sd = Math.sqrt(gOut[i]) - Math.sqrt(gIn[i]);
+      data[i * 4] = THREE.DataUtils.toHalfFloat(Math.max(-1, Math.min(1, sd / RANGE)));
+    }
+  }
+  function makeTex() {
+    const data = new Uint16Array(MW * MH * 4);
+    const t = new THREE.DataTexture(data, MW, MH, THREE.RGBAFormat, THREE.HalfFloatType);
+    t.magFilter = t.minFilter = THREE.LinearFilter; t.flipY = true; t.needsUpdate = true;
+    return t;
+  }
+  const texs = [makeTex(), makeTex()];
+
+  /* ---------- raymarched scene ---------- */
+  const canvas = $('c');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+  const baseDPR = Math.min(devicePixelRatio || 1, 1.5);
+  let scale = innerWidth * innerHeight > 1.6e6 ? 0.7 : 0.9;
+  const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const U = {
+    uRes: { value: new THREE.Vector2() }, uTime: { value: 0 }, uT: { value: 0 },
+    uBass: { value: 0 }, uMid: { value: 0 }, uTreble: { value: 0 }, uLevel: { value: 0 }, uBeat: { value: 0 },
+    uB: { value: [0, 0, 0, 0, 0] }, tA: { value: texs[0] }, tB: { value: texs[1] },
+    uCam: { value: new THREE.Vector3(0, 0.6, 10) }, uMotion: { value: motion }
+  };
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: 'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+    fragmentShader: `
+      precision highp float;
+      uniform vec2 uRes; uniform float uTime,uT,uBass,uMid,uTreble,uLevel,uBeat,uMotion;
+      uniform float uB[5]; uniform sampler2D tA,tB; uniform vec3 uCam;
+      const float TW=8.,TH=2.,RW=40./1024.*8.,FLOOR=-1.75;
+      const vec3 COL=vec3(.006,.022,.5);
+      float smin(float a,float b,float k){float h=clamp(.5+.5*(b-a)/k,0.,1.);return mix(b,a,h)-k*h*(1.-h);}
+      float sdTex(sampler2D t,vec2 uv){return texture2D(t,uv).r*RW;}
+      float melt=0.;
+      float textD(vec3 p){
+        vec2 uv=p.xy/vec2(TW,TH)+.5;
+        vec2 q=abs(p.xy)-vec2(TW,TH)*.5;
+        float box=length(max(q,0.));
+        float S=.85;
+        float k=smoothstep(0.,1.,clamp(uT*(1.+S)-uv.x*S,0.,1.));
+        melt=sin(k*3.14159);
+        float d2=max(mix(sdTex(tA,clamp(uv,0.,1.)),sdTex(tB,clamp(uv,0.,1.)),k),box);
+        float depth=.26+uBass*.07*uMotion+melt*.22;
+        vec2 w=vec2(d2+.05-melt*.1-uBass*.035*uMotion-uBeat*.02*uMotion,abs(p.z)-depth);
+        return min(max(w.x,w.y),0.)+length(max(w,0.))-.07;
+      }
+      float map(vec3 p){
+        float d=textD(p);
+        d+=sin(p.x*8.+uTime*2.6)*sin(p.y*10.-uTime*1.9)*(.004+uTreble*.02)*uMotion;
+        float kk=.55+melt*.35;
+        for(int i=0;i<5;i++){
+          float fi=float(i);
+          float a=uTime*(.22+uMid*.35)*uMotion*(mod(fi,2.)<1.?1.:-1.)+fi*1.2566;
+          vec3 c=vec3(cos(a)*(TW*.5+.35),sin(uTime*.35+fi*1.7)*.85,sin(a)*1.5);
+          float r=.06+uB[i]*.3*uMotion+uBeat*.035;
+          d=smin(d,length(p-c)-r,kk);
+        }
+        return d;
+      }
+      vec3 calcN(vec3 p){
+        vec2 e=vec2(1.,-1.)*.004;
+        return normalize(e.xyy*map(p+e.xyy)+e.yyx*map(p+e.yyx)+e.yxy*map(p+e.yxy)+e.xxx*map(p+e.xxx));
+      }
+      float shadow(vec3 ro,vec3 rd){
+        float res=1.,t=.03;
+        for(int i=0;i<28;i++){float h=map(ro+rd*t);res=min(res,10.*h/t);t+=clamp(h,.03,.4);if(res<.002||t>8.)break;}
+        return clamp(res,0.,1.);
+      }
+      vec3 bg(vec3 rd){return mix(vec3(.80,.76,.70),vec3(.86,.84,.80),smoothstep(-.3,.5,rd.y));}
+      void main(){
+        vec2 uv=(gl_FragCoord.xy-.5*uRes)/uRes.y;
+        vec3 ro=uCam, ta=vec3(0.,-.15,0.);
+        vec3 ww=normalize(ta-ro),uu=normalize(cross(ww,vec3(0.,1.,0.))),vv=cross(uu,ww);
+        vec3 rd=normalize(uv.x*uu+uv.y*vv+2.2*ww);
+        vec3 L=normalize(vec3(-.55,.9,.55));
+        float tF=rd.y<0.?(FLOOR-ro.y)/rd.y:1e9;
+        float t=0.,hit=0.;
+        for(int i=0;i<110;i++){
+          float h=map(ro+rd*t);
+          if(h<.0012*t){hit=1.;break;}
+          t+=h*.85;
+          if(t>tF||t>40.)break;
+        }
+        vec3 col=bg(rd);
+        if(hit>.5&&t<tF){
+          vec3 p=ro+rd*t,n=calcN(p);
+          float dif=clamp(dot(n,L),0.,1.);
+          float sh=shadow(p+n*.01,L);
+          float sky=.5+.5*n.y;
+          float ao=clamp(.35+.65*map(p+n*.18)/.18,0.,1.);
+          vec3 h=normalize(L-rd);
+          float spec=pow(clamp(dot(n,h),0.,1.),70.)*sh;
+          float fres=pow(1.-clamp(dot(n,-rd),0.,1.),4.);
+          vec3 c=COL*(.3*sky*ao+1.05*dif*sh)+vec3(.35,.4,.9)*.08*ao;
+          c+=bg(reflect(rd,n))*fres*.55*ao+vec3(1.)*spec*.9;
+          c+=vec3(.9,.95,1.)*pow(clamp(1.-n.y,0.,1.),3.)*.04;
+          col=c;
+        } else if(tF<40.){
+          vec3 p=ro+rd*tF;
+          float sh=shadow(p+vec3(0.,.01,0.),L);
+          float ao=clamp(map(p)/.9,0.,1.);
+          vec3 fc=vec3(.83,.79,.73)*(.68+.32*sh)*(.55+.45*ao);
+          fc+=COL*.05*(1.-ao);
+          col=mix(fc,bg(rd),smoothstep(10.,32.,tF));
+        }
+        col=pow(col,vec3(.4545));
+        col*=1.-.18*dot(uv,uv);
+        gl_FragColor=vec4(col,1.);
+      }`
+  }));
+  scene.add(quad);
+
+  function resize() {
+    renderer.setPixelRatio(baseDPR * scale);
+    renderer.setSize(innerWidth, innerHeight, false);
+    renderer.getDrawingBufferSize(U.uRes.value);
+  }
+  resize();
+
+  /* ---------- audio ---------- */
+  let ctx = null, analyser = null, freq = null, wave = null, current = null;
+  function ensureCtx() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      analyser = ctx.createAnalyser(); analyser.fftSize = 2048; analyser.smoothingTimeConstant = 0.78;
+      freq = new Uint8Array(analyser.frequencyBinCount); wave = new Uint8Array(analyser.fftSize);
+    }
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+  function unplug() { try { analyser?.disconnect(); } catch (e) {} }
+  function stopCurrent() { current?.stop(); current = null; setSource('idle'); }
+  function setSource(name) {
+    $('src').textContent = name;
+    $('bGen').classList.toggle('on', name === 'generative');
+    $('bGen').textContent = name === 'generative' ? 'Pause' : 'Play';
+    $('bMic').classList.toggle('on', name === 'microphone');
+    hint.style.opacity = name === 'idle' ? 1 : 0;
+    if (name === 'idle') hint.textContent = 'Play the generative track, drop an audio file, or use the mic';
+  }
+
+  function makeSynth() {
+    const ac = ensureCtx();
+    const out = ac.createGain(); out.gain.value = 0;
+    out.gain.linearRampToValueAtTime(0.9, ac.currentTime + 0.8);
+    const comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4;
+    out.connect(comp); comp.connect(analyser); analyser.connect(ac.destination);
+    const rev = ac.createConvolver(), len = ac.sampleRate * 3, ir = ac.createBuffer(2, len, ac.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3); }
+    rev.buffer = ir; const revG = ac.createGain(); revG.gain.value = 0.25; rev.connect(revG); revG.connect(out);
+    const bpm = 98, s16 = 60 / bpm / 4;
+    const noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    { const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+    const mf = m => 440 * Math.pow(2, (m - 69) / 12);
+    // bright, playful: D major-ish with marimba-like plucks
+    const chords = [[50, [62, 66, 69, 73]], [47, [59, 62, 66, 69]], [43, [59, 62, 67, 71]], [45, [61, 64, 69, 71]]];
+    function env(g, t, a, peak, dec) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + dec); }
+    function kick(t) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.frequency.setValueAtTime(120, t); o.frequency.exponentialRampToValueAtTime(45, t + 0.1);
+      env(g, t, 0.003, 0.9, 0.32); o.connect(g); g.connect(out); o.start(t); o.stop(t + 0.4);
+    }
+    function nz(t, type, f, q, peak, dec, send) {
+      const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), g = ac.createGain();
+      s.buffer = noise; fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+      env(g, t, 0.002, peak, dec); s.connect(fl); fl.connect(g); g.connect(out); if (send) g.connect(rev);
+      s.start(t, Math.random() * 0.5); s.stop(t + dec + 0.05);
+    }
+    function marimba(t, m, v) {
+      const o = ac.createOscillator(), o2 = ac.createOscillator(), g = ac.createGain(), g2 = ac.createGain();
+      o.type = 'sine'; o.frequency.value = mf(m); o2.type = 'sine'; o2.frequency.value = mf(m) * 4;
+      env(g, t, 0.003, v, 0.5); env(g2, t, 0.002, v * 0.25, 0.08);
+      o.connect(g); o2.connect(g2); g.connect(out); g2.connect(out); g.connect(rev);
+      o.start(t); o2.start(t); o.stop(t + 0.6); o2.stop(t + 0.15);
+    }
+    function bass(t, m, d) {
+      const o = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+      o.type = 'triangle'; o.frequency.value = mf(m);
+      f.type = 'lowpass'; f.frequency.value = 600;
+      env(g, t, 0.01, 0.42, d); o.connect(f); f.connect(g); g.connect(out); o.start(t); o.stop(t + d + 0.05);
+    }
+    function pad(t, notes, d) {
+      const g = ac.createGain(), f = ac.createBiquadFilter();
+      f.type = 'lowpass'; f.frequency.value = 1400;
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.035, t + 0.6); g.gain.linearRampToValueAtTime(0.0001, t + d + 0.4);
+      f.connect(g); g.connect(out); g.connect(rev);
+      notes.forEach(m => { const o = ac.createOscillator(); o.type = 'triangle'; o.frequency.value = mf(m); o.connect(f); o.start(t); o.stop(t + d + 0.5); });
+    }
+    let step = 0, next = ac.currentTime + 0.08, seed = 3, mel = [];
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const newMel = () => { mel = Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? rnd() < 0.7 : rnd() < 0.3) ? (rnd() * 6) | 0 : -1); };
+    newMel();
+    function schedule() {
+      while (next < ac.currentTime + 0.14) {
+        const s = step % 16, bar = Math.floor(step / 16), cyc = bar % 16, [root, voicing] = chords[bar % 4];
+        const sparse = cyc >= 12;
+        if (s === 0) { pad(next, voicing, s16 * 16); if (bar % 4 === 0 && bar) { seed = bar * 11 + 5; newMel(); } }
+        if (!sparse) {
+          if (s === 0 || s === 7 || s === 10) kick(next);
+          if (s === 4 || s === 12) nz(next, 'bandpass', 2400, 1.2, 0.22, 0.12, true);
+          if (s % 2 === 0) nz(next, 'highpass', 9000, 0.7, s % 4 === 2 ? 0.07 : 0.035, 0.03);
+          if (s === 0 || s === 6 || s === 10) bass(next, root - 12 + (s === 10 ? 7 : 0), s16 * 3);
+        }
+        const a = mel[s];
+        if (a >= 0) { const notes = [...voicing, voicing[0] + 12, voicing[1] + 12]; marimba(next, notes[a] + 12, sparse ? 0.2 : 0.16); }
+        next += s16; step++;
+      }
+    }
+    schedule();
+    const iv = setInterval(schedule, 25);
+    return { name: 'generative', stop() { clearInterval(iv); const t = ac.currentTime; out.gain.cancelScheduledValues(t); out.gain.setValueAtTime(out.gain.value, t); out.gain.linearRampToValueAtTime(0, t + 0.4); setTimeout(() => out.disconnect(), 700); } };
+  }
+
+  function playFile(file) {
+    if (!file || (!/^audio\//.test(file.type) && !/\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(file.name))) { toast('That file is not audio.'); return; }
+    stopCurrent(); ensureCtx(); unplug();
+    const el = new Audio(); el.src = URL.createObjectURL(file); el.loop = true;
+    const src = ctx.createMediaElementSource(el); src.connect(analyser); analyser.connect(ctx.destination);
+    el.play().catch(() => toast('Press Space to start the file.'));
+    current = { name: 'file', el, stop() { el.pause(); src.disconnect(); URL.revokeObjectURL(el.src); } };
+    setSource(file.name.length > 30 ? file.name.slice(0, 28) + '…' : file.name);
+  }
+  async function startMic() {
+    if (current?.name === 'microphone') { stopCurrent(); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      stopCurrent(); ensureCtx(); unplug();
+      const src = ctx.createMediaStreamSource(stream); src.connect(analyser);
+      current = { name: 'microphone', stop() { stream.getTracks().forEach(t => t.stop()); src.disconnect(); } };
+      setSource('microphone');
+    } catch (e) { toast('The microphone is not available here. Open the page directly in a browser to use it, or load an audio file.'); }
+  }
+  $('bGen').onclick = () => {
+    if (current?.name === 'generative') { stopCurrent(); return; }
+    stopCurrent();
+    try { ensureCtx(); unplug(); current = makeSynth(); setSource('generative'); } catch (e) { toast('Audio could not start in this browser.'); }
+  };
+  $('file').onchange = e => { playFile(e.target.files[0]); e.target.value = ''; };
+  $('bMic').onclick = startMic;
+  addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
+  addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
+  addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); const f = e.dataTransfer.files[0]; if (f) playFile(f); });
+
+  /* ---------- analysis ---------- */
+  const NB = 20, spec = new Float32Array(NB), bMax = new Float32Array(NB).fill(0.2);
+  const audio = { bass: 0, mid: 0, treble: 0, level: 0, beat: 0 };
+  let bassAvg = 0, lastBeat = -1e9;
+  function avg(a, b) { let s = 0; for (let i = a; i < b; i++) s += spec[i]; return s / (b - a); }
+  function analyse(now, dt) {
+    const t = now / 1000, sens = state.sens;
+    if (current && analyser) {
+      analyser.getByteFrequencyData(freq); analyser.getByteTimeDomainData(wave);
+      const hz = ctx.sampleRate / analyser.fftSize;
+      for (let b = 0; b < NB; b++) {
+        const lo = Math.max(1, Math.floor(30 * Math.pow(400, b / NB) / hz)), hi = Math.max(lo, Math.floor(30 * Math.pow(400, (b + 1) / NB) / hz));
+        let s = 0; for (let i = lo; i <= hi; i++) s += freq[i];
+        const raw = s / (hi - lo + 1) / 255;
+        bMax[b] = Math.max(raw, bMax[b] * 0.998, 0.15);
+        const v = Math.min(1, Math.pow(raw / bMax[b], 2.2) * sens);
+        spec[b] += (v - spec[b]) * (v > spec[b] ? 0.45 : 0.08);
+      }
+      let r = 0; for (let i = 0; i < wave.length; i += 4) { const v = (wave[i] - 128) / 128; r += v * v; }
+      audio.level += (Math.min(1, Math.sqrt(r / (wave.length / 4)) * 3 * sens) - audio.level) * 0.1;
+      const rb = (freq[2] + freq[3] + freq[4] + freq[5]) / 1020;
+      bassAvg += (rb - bassAvg) * 0.05;
+      if (rb > bassAvg * 1.15 + 0.03 && rb > 0.4 && now - lastBeat > 280) { lastBeat = now; audio.beat = 1; onBeat(now); }
+    } else {
+      for (let b = 0; b < NB; b++) spec[b] += ((0.25 + 0.2 * Math.sin(t * 0.8 + b * 0.7)) * 0.5 - spec[b]) * 0.04;
+      audio.level += (0.08 - audio.level) * 0.05;
+    }
+    audio.beat *= Math.pow(0.015, dt);
+    const sm = (k, v) => { audio[k] += (v - audio[k]) * 0.15; };
+    sm('bass', avg(0, 4)); sm('mid', avg(5, 13)); sm('treble', avg(13, NB));
+    const groups = [[0, 3], [3, 7], [7, 11], [11, 15], [15, 20]];
+    groups.forEach(([a, b], i) => { U.uB.value[i] += (avg(a, b) - U.uB.value[i]) * 0.2; });
+  }
+
+  /* ---------- sequencing ---------- */
+  let words = [], idx = -1, morphing = false, T = 0, lastSwitch = 0, beats = 0;
+  const DUR = reduce ? 3.6 : 2.8;
+  function parseWords(s) { const w = s.split(/[,\n]+/).map(x => x.trim()).filter(Boolean).slice(0, 40); return w.length ? w : DEFAULT_WORDS.slice(); }
+  function nextWord(now) {
+    if (morphing) return;
+    idx = (idx + 1) % words.length;
+    makeSDF(words[idx], texs[1].image.data); texs[1].needsUpdate = true;
+    morphing = true; T = 0; lastSwitch = now; beats = 0;
+  }
+  function settle() { texs.reverse(); U.tA.value = texs[0]; U.tB.value = texs[1]; U.uT.value = 0; morphing = false; }
+  function onBeat(now) { beats++; if (!morphing && now - lastSwitch > 5000 && beats >= 8) nextWord(now); }
+  let wTimer;
+  $('words').oninput = e => {
+    state.words = e.target.value; save(); clearTimeout(wTimer);
+    wTimer = setTimeout(() => { words = parseWords(state.words); if (morphing) settle(); idx = -1; nextWord(performance.now()); }, 800);
+  };
+  $('sens').oninput = e => { state.sens = +e.target.value; save(); };
+  $('bNext').onclick = () => nextWord(performance.now());
+  $('bHide').onclick = () => document.body.classList.add('hide');
+  $('bFull').onclick = () => { const d = document; const p = d.fullscreenElement ? d.exitFullscreen() : d.documentElement.requestFullscreen?.(); p?.catch?.(() => toast('Full screen is not allowed here.')); };
+  canvas.addEventListener('click', () => { if (document.body.classList.contains('hide')) document.body.classList.remove('hide'); else nextWord(performance.now()); });
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('hide');
+    else if (e.key === 'ArrowRight') nextWord(performance.now());
+    else if (e.key === ' ') { e.preventDefault(); if (current?.el) current.el.paused ? current.el.play() : current.el.pause(); else $('bGen').click(); }
+  });
+  const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+  addEventListener('pointermove', e => { mouse.tx = e.clientX / innerWidth * 2 - 1; mouse.ty = e.clientY / innerHeight * 2 - 1; });
+  addEventListener('resize', resize);
+
+  /* ---------- frame (with adaptive resolution) ---------- */
+  let prev = performance.now(), acc = 0, frames = 0;
+  function frame(now) {
+    const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+    acc += dt; frames++;
+    if (acc > 1.2) {
+      const fps = frames / acc;
+      if (fps < 40 && scale > 0.45) { scale = Math.max(0.45, scale - 0.1); resize(); }
+      else if (fps > 58 && scale < 1) { scale = Math.min(1, scale + 0.05); resize(); }
+      acc = 0; frames = 0;
+    }
+    const t = now / 1000;
+    analyse(now, dt);
+    if (!morphing && now - lastSwitch > (current ? 10000 : 6000)) nextWord(now);
+    if (morphing) { T += dt / DUR; U.uT.value = Math.min(1, T); if (T >= 1) settle(); }
+    U.uTime.value = t; U.uBass.value = audio.bass; U.uMid.value = audio.mid; U.uTreble.value = audio.treble;
+    U.uLevel.value = audio.level; U.uBeat.value = audio.beat;
+    mouse.x += (mouse.tx - mouse.x) * 0.03; mouse.y += (mouse.ty - mouse.y) * 0.03;
+    const aspect = innerWidth / innerHeight;
+    const d = Math.max(12.5, 5.6 * 2.2 / aspect);
+    const a = (Math.sin(t * 0.07) * 0.3 + mouse.x * 0.25) * motion;
+    const el = 0.07 + (Math.sin(t * 0.05) * 0.04 - mouse.y * 0.06) * motion;
+    U.uCam.value.set(Math.sin(a) * Math.cos(el) * d, Math.sin(el) * d, Math.cos(a) * Math.cos(el) * d);
+    renderer.render(scene, cam);
+    requestAnimationFrame(frame);
+  }
+
+  const fontReady = document.fonts ? Promise.race([document.fonts.load('800 150px Rubik'), new Promise(r => setTimeout(r, 2500))]) : Promise.resolve();
+  fontReady.then(() => {
+    words = parseWords(state.words);
+    makeSDF('', texs[0].image.data); texs[0].needsUpdate = true;
+    setSource('idle');
+    nextWord(performance.now());
+    requestAnimationFrame(frame);
+  });
+}
+}
+</script>
+</body>
+</html>
