@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Resonant silk</title>
+<meta name="claude:search" content="A minimal, monochrome, sound-reactive 3D WebGL piece: a flowing silk-like wire mesh on black, with words embossed into it and a thin glass sphere floating above. Sound shapes the waves; on each change a wave washes across the surface, sinking one word and raising the next. Play the built-in generative track, load an audio file or use a microphone, and type your own words.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=Unbounded:wght@700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#050506;--ink:#e9e9ec;--dim:#6d6d74}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 Inter,system-ui,sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}
+canvas{display:block;position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+header{position:fixed;top:22px;left:26px;right:26px;display:flex;justify-content:space-between;pointer-events:none;transition:opacity .6s}
+h1{margin:0;font:500 13px Inter,sans-serif;letter-spacing:.01em}
+#src{color:var(--dim)}
+#ui{position:fixed;left:26px;right:26px;bottom:18px;display:flex;flex-wrap:wrap;align-items:center;gap:0 22px;transition:opacity .6s}
+body.hide #ui,body.hide header{opacity:0;pointer-events:none}
+button,label.btn{font:500 13px Inter,sans-serif;color:var(--dim);background:none;border:0;padding:0;min-height:44px;display:inline-flex;align-items:center;cursor:pointer;white-space:nowrap;transition:color .2s}
+button:hover,label.btn:hover,button.on{color:var(--ink)}
+button:focus-visible,label.btn:focus-within,input:focus-visible{outline:1px solid var(--ink);outline-offset:4px}
+#words{flex:0 1 300px;height:32px;font:400 16px Inter,sans-serif;color:var(--ink);background:none;border:0;border-bottom:1px solid #222226;padding:0 2px}
+#words:focus{border-color:var(--dim);outline:none}
+.sp{flex:1 1 0}
+input[type=range]{width:90px;accent-color:#bbb;height:44px;opacity:.55}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+#hint{position:fixed;left:0;right:0;bottom:84px;color:var(--dim);text-align:center;pointer-events:none;transition:opacity .8s}
+#toast{position:fixed;left:50%;top:22px;transform:translateX(-50%);max-width:min(460px,70%);opacity:0;transition:opacity .3s;pointer-events:none;text-align:center}
+#toast.show{opacity:1}
+#drop{position:fixed;inset:14px;border:1px solid var(--dim);display:none;place-items:center;background:rgba(5,5,6,.6)}
+body.drag #drop{display:grid}
+@media(max-width:640px){#ui{left:16px;right:16px;gap:0 16px}header{left:16px;right:16px}#words{flex-basis:100%;order:-1}.sp{display:none}#hint{bottom:130px}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Dot surface with embossed words, reacting to sound"></canvas>
+<header><h1>Resonant silk</h1><div id="src">idle</div></header>
+<div id="hint">Loading…</div>
+<div id="toast" role="status"></div>
+<div id="drop">Drop an audio file</div>
+<div id="ui">
+  <button id="bGen" title="Built-in generative soundtrack (Space)">Play</button>
+  <label class="btn" title="Play an audio file from your device">File<input id="file" type="file" accept="audio/*"></label>
+  <button id="bMic" title="Use your microphone">Mic</button>
+  <input id="words" aria-label="Words, separated by commas" spellcheck="false" autocomplete="off">
+  <input id="sens" type="range" min="0.3" max="2" step="0.05" value="1" aria-label="Sensitivity" title="Sensitivity">
+  <span class="sp"></span>
+  <button id="bNext" title="Next word (→)">Next</button>
+  <button id="bFull" title="Full screen">Full screen</button>
+  <button id="bHide" title="Hide controls (H)">Hide</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script>
+{
+const DEFAULT_WORDS = ['transaction', 'defines', 'outcome', '…'];
+const $ = id => document.getElementById(id);
+const hint = $('hint'), toastEl = $('toast');
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const motion = reduce ? 0.35 : 1;
+let toastT;
+function toast(msg) { toastEl.textContent = msg; toastEl.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove('show'), 4200); }
+
+let store = {};
+try { store = JSON.parse(localStorage.getItem('resonant-silk') || '{}'); } catch (e) {}
+const hot = window.claude?.hot;
+const state = { words: store.words ?? DEFAULT_WORDS.join(', '), sens: store.sens ?? 1 };
+function save() { try { localStorage.setItem('resonant-silk', JSON.stringify(state)); } catch (e) {} }
+hot?.snapshot?.(() => ({ ...state }));
+
+if (!window.THREE) hint.textContent = 'The 3D library could not load. Check your connection and reload.';
+else { const boot = d => start(Object.assign(state, d || {})); hot?.ready ? hot.ready(boot) : boot(hot?.data); }
+
+function start() {
+  $('words').value = state.words;
+  $('sens').value = state.sens;
+
+  const NOISE = `
+  vec3 mod289(vec3 x){return x-floor(x*(1./289.))*289.;}
+  vec4 mod289(vec4 x){return x-floor(x*(1./289.))*289.;}
+  vec4 permute(vec4 x){return mod289(((x*34.)+1.)*x);}
+  vec4 taylorInvSqrt(vec4 r){return 1.79284291400159-0.85373472095314*r;}
+  float snoise(vec3 v){
+    const vec2 C=vec2(1./6.,1./3.);const vec4 D=vec4(0.,.5,1.,2.);
+    vec3 i=floor(v+dot(v,C.yyy));vec3 x0=v-i+dot(i,C.xxx);
+    vec3 g=step(x0.yzx,x0.xyz);vec3 l=1.-g;vec3 i1=min(g.xyz,l.zxy);vec3 i2=max(g.xyz,l.zxy);
+    vec3 x1=x0-i1+C.xxx;vec3 x2=x0-i2+C.yyy;vec3 x3=x0-D.yyy;
+    i=mod289(i);
+    vec4 p=permute(permute(permute(i.z+vec4(0.,i1.z,i2.z,1.))+i.y+vec4(0.,i1.y,i2.y,1.))+i.x+vec4(0.,i1.x,i2.x,1.));
+    float n_=.142857142857;vec3 ns=n_*D.wyz-D.xzx;
+    vec4 j=p-49.*floor(p*ns.z*ns.z);vec4 x_=floor(j*ns.z);vec4 y_=floor(j-7.*x_);
+    vec4 x=x_*ns.x+ns.yyyy;vec4 y=y_*ns.x+ns.yyyy;vec4 h=1.-abs(x)-abs(y);
+    vec4 b0=vec4(x.xy,y.xy);vec4 b1=vec4(x.zw,y.zw);
+    vec4 s0=floor(b0)*2.+1.;vec4 s1=floor(b1)*2.+1.;vec4 sh=-step(h,vec4(0.));
+    vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy;vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+    vec3 p0=vec3(a0.xy,h.x);vec3 p1=vec3(a0.zw,h.y);vec3 p2=vec3(a1.xy,h.z);vec3 p3=vec3(a1.zw,h.w);
+    vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+    p0*=norm.x;p1*=norm.y;p2*=norm.z;p3*=norm.w;
+    vec4 m=max(.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.);m=m*m;
+    return 42.*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+  }`;
+
+  /* ---------- renderer ---------- */
+  const canvas = $('c');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  const PR = Math.min(devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(PR);
+  renderer.setClearColor(0x050506, 1);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 120);
+
+  /* ---------- word heightmaps (two canvases, swapped) ---------- */
+  function makeMap() {
+    const c = document.createElement('canvas'); c.width = 1024; c.height = 256;
+    const tex = new THREE.CanvasTexture(c);
+    tex.minFilter = THREE.LinearFilter; tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    return { c, g: c.getContext('2d'), tex };
+  }
+  const maps = [makeMap(), makeMap()];
+  function drawWord(map, text) {
+    const { c, g } = map, W = c.width, H = c.height;
+    g.clearRect(0, 0, W, H);
+    let fs = 170;
+    g.font = `700 ${fs}px Unbounded, sans-serif`;
+    const tw = g.measureText(text).width;
+    if (tw > W * 0.88) fs = Math.floor(fs * W * 0.88 / tw);
+    g.font = `700 ${fs}px Unbounded, sans-serif`;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillStyle = '#fff';
+    g.filter = 'blur(2.5px)';
+    g.fillText(text, W / 2, H / 2 + fs * 0.04);
+    g.filter = 'none';
+    map.tex.needsUpdate = true;
+  }
+
+  /* ---------- spectrum texture ---------- */
+  const NB = 48;
+  const specData = new Uint8Array(NB * 4);
+  const specTex = new THREE.DataTexture(specData, NB, 1, THREE.RGBAFormat);
+  specTex.magFilter = specTex.minFilter = THREE.LinearFilter; specTex.needsUpdate = true;
+
+  /* ---------- the dot surface ---------- */
+  const small = innerWidth < 700 || (navigator.hardwareConcurrency || 8) <= 4;
+  const GX = small ? 240 : 380, GY = small ? 200 : 330, SW = 32, SD = 20;
+  const TW = 19, TH = TW / 4;
+  const pos = new Float32Array(GX * GY * 3);
+  for (let j = 0, k = 0; j < GY; j++) for (let i = 0; i < GX; i++, k += 3) {
+    pos[k] = (i / (GX - 1) - 0.5) * SW;
+    pos[k + 1] = (j / (GY - 1) - 0.5) * SD + 3.5;
+    pos[k + 2] = 0;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 60);
+  const U = {
+    tA: { value: maps[0].tex }, tB: { value: maps[1].tex }, tSpec: { value: specTex },
+    uT: { value: 0 }, uTime: { value: 0 }, uBass: { value: 0 }, uMid: { value: 0 }, uTreble: { value: 0 }, uLevel: { value: 0 },
+    uBeatAge: { value: 99 }, uFocus: { value: 18 }, uPR: { value: PR }, uMotion: { value: motion },
+    uTW: { value: TW }, uTH: { value: TH }, uW: { value: SW }, uDot: { value: small ? 1.25 : 1 }
+  };
+  const dotMat = new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: NOISE + `
+      uniform sampler2D tA,tB,tSpec;
+      uniform float uT,uTime,uBass,uMid,uTreble,uLevel,uBeatAge,uFocus,uPR,uMotion,uTW,uTH,uW,uDot;
+      varying float vB,vA,vSoft;
+      float textH(sampler2D t,vec2 p){
+        vec2 uv=vec2(p.x/uTW+.5,p.y/uTH+.5);
+        if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.)return 0.;
+        return texture2D(t,uv).r;
+      }
+      void main(){
+        vec3 p=position;
+        // transition: a front sweeps left to right, sinking the old word and raising the new one
+        float S=.9;
+        float ph=clamp(uT*(1.+S)-(p.x/uW+.5)*S,0.,1.);
+        float hA=textH(tA,p.xy),hB=textH(tB,p.xy);
+        float th=hA*(1.-smoothstep(0.,.5,ph))+hB*smoothstep(.5,1.,ph);
+        float crest=sin(ph*3.14159);
+        float t=uTime*.1;
+        float zone=smoothstep(0.,.35,1.-max(abs(p.x)/(uTW*.58),abs(p.y)/(uTH*.95)));
+        float w=snoise(vec3(p.x*.075,p.y*.1,t))*(.9+uBass*.9)
+               +snoise(vec3(p.x*.22+3.,p.y*.26,t*1.8))*(.12+uMid*.45)
+               +snoise(vec3(p.x*1.1,p.y*1.1,t*5.))*uTreble*.14;
+        w*=mix(1.,.12,zone);
+        float sp=texture2D(tSpec,vec2(clamp(abs(p.x)/(uW*.5),0.,1.),.5)).r;
+        w+=sp*1.3*(1.-zone)*smoothstep(-8.,0.,p.y)*smoothstep(10.,2.,p.y);
+        float r=length(p.xy*vec2(.8,1.));
+        w+=exp(-pow(r-uBeatAge*8.,2.)*.35)*exp(-uBeatAge*1.1)*.55;
+        // the wave front itself lifts and ruffles the surface as it passes
+        float ruffle=snoise(vec3(p.x*.6,p.y*.6,uTime*.8))*crest;
+        p.z=(w+crest*.9+ruffle*.35)*uMotion+th*(.32+uBass*.18);
+        vec4 mv=modelViewMatrix*vec4(p,1.);
+        gl_Position=projectionMatrix*mv;
+        float depth=-mv.z;
+        float coc=abs(depth-uFocus);
+        gl_PointSize=(1.35+th*.5+coc*.42+uTreble*.5)*uDot*uPR*(16./depth);
+        vSoft=clamp(coc*.06,.12,.5);
+        float crestLight=crest*.35;
+        vB=.17+th*1.5+max(w,0.)*.22+crestLight+uLevel*.06;
+        vA=(1./(1.+coc*coc*.03))*smoothstep(46.,14.,depth);
+      }`,
+    fragmentShader: `
+      varying float vB,vA,vSoft;
+      void main(){
+        float d=length(gl_PointCoord-.5);
+        float a=1.-smoothstep(.5-vSoft,.5,d);
+        gl_FragColor=vec4(vec3(.93,.94,1.)*vB,a*vA*.3);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+  });
+  const surface = new THREE.Points(geo, dotMat);
+  // silk: fine horizontal threads plus sparse vertical ones, sharing the dots' positions and shader
+  const lineMat = dotMat.clone(); lineMat.uniforms = U;
+  lineMat.fragmentShader = 'varying float vB,vA,vSoft;void main(){gl_FragColor=vec4(vec3(.9,.92,1.)*vB,vA*.5);}';
+  const seg = [];
+  for (let j = 0; j < GY; j++) for (let i = 0; i < GX - 1; i++) seg.push(j * GX + i, j * GX + i + 1);
+  for (let i = 0; i < GX; i += 12) for (let j = 0; j < GY - 1; j++) seg.push(j * GX + i, (j + 1) * GX + i);
+  const lgeo = new THREE.BufferGeometry();
+  lgeo.setAttribute('position', geo.attributes.position); lgeo.setIndex(seg); lgeo.boundingSphere = geo.boundingSphere;
+  const lines = new THREE.LineSegments(lgeo, lineMat);
+  const sheet = new THREE.Group();
+  sheet.rotation.x = -0.78;
+  sheet.add(lines, surface);
+  scene.add(sheet);
+
+  /* ---------- glass sphere ---------- */
+  const glassU = { uTime: U.uTime, uBass: U.uBass, uLevel: U.uLevel, uMotion: U.uMotion };
+  const glass = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 96), new THREE.ShaderMaterial({
+    uniforms: glassU,
+    vertexShader: NOISE + `
+      uniform float uTime,uBass,uMotion;
+      varying vec3 vN,vV,vW;
+      void main(){
+        vec3 n=normalize(position);
+        float d=snoise(n*1.6+vec3(uTime*.12))*(.005+uBass*.018)*uMotion;
+        vec4 mv=modelViewMatrix*vec4(position*(1.+d),1.);
+        vN=normalize(normalMatrix*n); vV=-mv.xyz; vW=n;
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader: NOISE + `
+      uniform float uTime,uLevel;
+      varying vec3 vN,vV,vW;
+      void main(){
+        vec3 N=normalize(vN),V=normalize(vV);
+        float f=pow(1.-abs(dot(N,V)),4.);
+        float cres=smoothstep(.1,.95,dot(N,normalize(vec3(-.9,-.25,.35))));
+        float ribbon=smoothstep(.55,1.,snoise(vW*1.3+vec3(0.,uTime*.08,0.))*.5+.5)*cres;
+        float a=f*(.22+cres*.9)+ribbon*f*1.2;
+        gl_FragColor=vec4(vec3(.82,.88,1.)*(.8+uLevel*.6),a*.75);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+  }));
+  glass.position.set(0, 4.8, -9);
+  glass.scale.setScalar(4.2);
+  scene.add(glass);
+
+  function resize() {
+    renderer.setSize(innerWidth, innerHeight, false);
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  }
+  resize();
+
+  /* ---------- audio ---------- */
+  let ctx = null, analyser = null, freq = null, wave = null, current = null;
+  function ensureCtx() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      analyser = ctx.createAnalyser(); analyser.fftSize = 2048; analyser.smoothingTimeConstant = 0.78;
+      freq = new Uint8Array(analyser.frequencyBinCount); wave = new Uint8Array(analyser.fftSize);
+    }
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+  function unplug() { try { analyser?.disconnect(); } catch (e) {} }
+  function stopCurrent() { current?.stop(); current = null; setSource('idle'); }
+  function setSource(name) {
+    $('src').textContent = name;
+    $('bGen').classList.toggle('on', name === 'generative');
+    $('bGen').textContent = name === 'generative' ? 'Pause' : 'Play';
+    $('bMic').classList.toggle('on', name === 'microphone');
+    hint.style.opacity = name === 'idle' ? 1 : 0;
+    if (name === 'idle') hint.textContent = 'Play the generative track, drop an audio file, or use the mic';
+  }
+
+  function makeSynth() {
+    const ac = ensureCtx();
+    const out = ac.createGain(); out.gain.value = 0;
+    out.gain.linearRampToValueAtTime(0.9, ac.currentTime + 0.8);
+    const comp = ac.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4;
+    out.connect(comp); comp.connect(analyser); analyser.connect(ac.destination);
+    const rev = ac.createConvolver(), len = ac.sampleRate * 3.6, ir = ac.createBuffer(2, len, ac.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6); }
+    rev.buffer = ir; const revG = ac.createGain(); revG.gain.value = 0.36; rev.connect(revG); revG.connect(out);
+    const dl = ac.createDelay(1), fb = ac.createGain(), dlG = ac.createGain();
+    const bpm = 108, s16 = 60 / bpm / 4;
+    dl.delayTime.value = s16 * 3; fb.gain.value = 0.4; dlG.gain.value = 0.3;
+    dl.connect(fb); fb.connect(dl); dl.connect(dlG); dlG.connect(out); dlG.connect(rev);
+    const noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    { const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+    const mf = m => 440 * Math.pow(2, (m - 69) / 12);
+    const chords = [[45, [60, 64, 67, 71]], [41, [57, 60, 64, 67]], [48, [55, 64, 67, 74]], [43, [59, 62, 67, 69]]];
+    function env(g, t, a, peak, dec) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + dec); }
+    function kick(t) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.14);
+      env(g, t, 0.003, 0.95, 0.45); o.connect(g); g.connect(out); o.start(t); o.stop(t + 0.5);
+    }
+    function nz(t, type, f, q, peak, dec, send) {
+      const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), g = ac.createGain();
+      s.buffer = noise; fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+      env(g, t, 0.002, peak, dec); s.connect(fl); fl.connect(g); g.connect(out); if (send) g.connect(rev);
+      s.start(t, Math.random() * 0.5); s.stop(t + dec + 0.05);
+    }
+    function bass(t, m, d) {
+      const o = ac.createOscillator(), f = ac.createBiquadFilter(), g = ac.createGain();
+      o.type = 'sawtooth'; o.frequency.value = mf(m);
+      f.type = 'lowpass'; f.Q.value = 5; f.frequency.setValueAtTime(200, t); f.frequency.exponentialRampToValueAtTime(700, t + 0.02); f.frequency.exponentialRampToValueAtTime(160, t + d);
+      env(g, t, 0.005, 0.28, d); o.connect(f); f.connect(g); g.connect(out); o.start(t); o.stop(t + d + 0.05);
+    }
+    function pad(t, notes, d) {
+      const f = ac.createBiquadFilter(), g = ac.createGain();
+      f.type = 'lowpass'; f.frequency.setValueAtTime(450, t); f.frequency.linearRampToValueAtTime(1500, t + d * 0.6); f.frequency.linearRampToValueAtTime(600, t + d);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.06, t + 0.9); g.gain.linearRampToValueAtTime(0.0001, t + d + 0.7);
+      f.connect(g); g.connect(out); g.connect(rev);
+      notes.forEach(m => [-7, 7].forEach(dt => {
+        const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = mf(m); o.detune.value = dt;
+        o.connect(f); o.start(t); o.stop(t + d + 0.8);
+      }));
+    }
+    function pluck(t, m) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine'; o.frequency.value = mf(m);
+      env(g, t, 0.004, 0.14, 0.4); o.connect(g); g.connect(out); g.connect(dl); o.start(t); o.stop(t + 0.5);
+    }
+    let step = 0, next = ac.currentTime + 0.08, seed = 1, arp = [];
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const newArp = () => { arp = Array.from({ length: 16 }, () => rnd() < 0.36 ? (rnd() * 4) | 0 : -1); };
+    newArp();
+    function schedule() {
+      while (next < ac.currentTime + 0.14) {
+        const s = step % 16, bar = Math.floor(step / 16), cyc = bar % 24, [root, voicing] = chords[bar % 4];
+        const breakdown = cyc >= 16 && cyc < 20, build = cyc === 15 || cyc === 23;
+        if (s === 0) { pad(next, voicing, s16 * 16); if (bar % 8 === 0 && bar) { seed = bar * 7 + 3; newArp(); } }
+        if (!breakdown) {
+          if (s % 4 === 0 || (build && s >= 12)) kick(next);
+          if (s === 4 || s === 12) nz(next, 'bandpass', 1600, 0.8, 0.3, 0.22, true);
+          if (s % 2 === 0 && s % 4 !== 0) nz(next, 'highpass', 8000, 0.6, 0.08, 0.05);
+          if ([0, 3, 6, 10, 14].includes(s)) bass(next, s === 6 ? root + 12 : root, s16 * (s === 0 ? 2.6 : 1.6));
+        }
+        if (build && s % 2 === 1) nz(next, 'bandpass', 900 + s * 300, 1.5, 0.06 + s * 0.01, 0.08, true);
+        const a = arp[s];
+        if (a >= 0) pluck(next, voicing[a] + 12 + (breakdown && s > 8 ? 12 : 0));
+        next += s16; step++;
+      }
+    }
+    schedule();
+    const iv = setInterval(schedule, 25);
+    return { name: 'generative', stop() { clearInterval(iv); const t = ac.currentTime; out.gain.cancelScheduledValues(t); out.gain.setValueAtTime(out.gain.value, t); out.gain.linearRampToValueAtTime(0, t + 0.4); setTimeout(() => out.disconnect(), 700); } };
+  }
+
+  function playFile(file) {
+    if (!file || (!/^audio\//.test(file.type) && !/\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(file.name))) { toast('That file is not audio.'); return; }
+    stopCurrent(); ensureCtx(); unplug();
+    const el = new Audio(); el.src = URL.createObjectURL(file); el.loop = true;
+    const src = ctx.createMediaElementSource(el); src.connect(analyser); analyser.connect(ctx.destination);
+    el.play().catch(() => toast('Press Space to start the file.'));
+    current = { name: 'file', el, stop() { el.pause(); src.disconnect(); URL.revokeObjectURL(el.src); } };
+    setSource(file.name.length > 30 ? file.name.slice(0, 28) + '…' : file.name);
+  }
+  async function startMic() {
+    if (current?.name === 'microphone') { stopCurrent(); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      stopCurrent(); ensureCtx(); unplug();
+      const src = ctx.createMediaStreamSource(stream); src.connect(analyser);
+      current = { name: 'microphone', stop() { stream.getTracks().forEach(t => t.stop()); src.disconnect(); } };
+      setSource('microphone');
+    } catch (e) { toast('The microphone is not available here. Open the page directly in a browser to use it, or load an audio file.'); }
+  }
+  $('bGen').onclick = () => {
+    if (current?.name === 'generative') { stopCurrent(); return; }
+    stopCurrent();
+    try { ensureCtx(); unplug(); current = makeSynth(); setSource('generative'); } catch (e) { toast('Audio could not start in this browser.'); }
+  };
+  $('file').onchange = e => { playFile(e.target.files[0]); e.target.value = ''; };
+  $('bMic').onclick = startMic;
+  addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
+  addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
+  addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); const f = e.dataTransfer.files[0]; if (f) playFile(f); });
+
+  /* ---------- analysis ---------- */
+  const spec = new Float32Array(NB), bMax = new Float32Array(NB).fill(0.2);
+  const audio = { bass: 0, mid: 0, treble: 0, level: 0 };
+  let bassAvg = 0, lastBeat = -1e9, beatAt = -1e9;
+  function avg(a, b) { let s = 0; for (let i = a; i < b; i++) s += spec[i]; return s / (b - a); }
+  function analyse(now) {
+    const t = now / 1000, sens = state.sens;
+    if (current && analyser) {
+      analyser.getByteFrequencyData(freq); analyser.getByteTimeDomainData(wave);
+      const hz = ctx.sampleRate / analyser.fftSize;
+      for (let b = 0; b < NB; b++) {
+        const lo = Math.max(1, Math.floor(30 * Math.pow(400, b / NB) / hz)), hi = Math.max(lo, Math.floor(30 * Math.pow(400, (b + 1) / NB) / hz));
+        let s = 0; for (let i = lo; i <= hi; i++) s += freq[i];
+        const raw = s / (hi - lo + 1) / 255;
+        bMax[b] = Math.max(raw, bMax[b] * 0.998, 0.15);
+        const v = Math.min(1, Math.pow(raw / bMax[b], 2.2) * sens);
+        spec[b] += (v - spec[b]) * (v > spec[b] ? 0.45 : 0.08);
+      }
+      let r = 0; for (let i = 0; i < wave.length; i += 4) { const v = (wave[i] - 128) / 128; r += v * v; }
+      audio.level += (Math.min(1, Math.sqrt(r / (wave.length / 4)) * 3 * sens) - audio.level) * 0.1;
+      const rb = (freq[2] + freq[3] + freq[4] + freq[5]) / 1020;
+      bassAvg += (rb - bassAvg) * 0.05;
+      if (rb > bassAvg * 1.15 + 0.03 && rb > 0.45 && now - lastBeat > 300) { lastBeat = now; beatAt = now; onBeat(now); }
+    } else {
+      for (let b = 0; b < NB; b++) spec[b] += ((0.16 + 0.14 * Math.sin(t * 0.7 + b * 0.3) * Math.sin(t * 0.29 + b * 0.09)) * 0.5 - spec[b]) * 0.04;
+      audio.level += (0.08 - audio.level) * 0.05;
+    }
+    const sm = (k, v) => { audio[k] += (v - audio[k]) * 0.15; };
+    sm('bass', avg(0, 8)); sm('mid', avg(10, 30)); sm('treble', avg(32, NB));
+    for (let b = 0; b < NB; b++) specData[b * 4] = specData[b * 4 + 1] = specData[b * 4 + 2] = Math.min(255, spec[b] * 255);
+    specTex.needsUpdate = true;
+  }
+
+  /* ---------- sequencing ---------- */
+  let words = [], idx = 0, morphing = false, T = 0, lastSwitch = 0, beats = 0;
+  const DUR = reduce ? 4 : 3.2;
+  function parseWords(s) { const w = s.split(/[,\n]+/).map(x => x.trim()).filter(Boolean).slice(0, 40); return w.length ? w : DEFAULT_WORDS.slice(); }
+  function nextWord(now) {
+    if (morphing) return;
+    idx = (idx + 1) % words.length;
+    drawWord(maps[1], words[idx]);
+    morphing = true; T = 0; lastSwitch = now; beats = 0;
+  }
+  function settle() { // B becomes the resting word
+    maps.reverse(); U.tA.value = maps[0].tex; U.tB.value = maps[1].tex; U.uT.value = 0; morphing = false;
+  }
+  function onBeat(now) { beats++; if (!morphing && now - lastSwitch > 5000 && beats >= 8) nextWord(now); }
+  let wTimer;
+  $('words').oninput = e => {
+    state.words = e.target.value; save(); clearTimeout(wTimer);
+    wTimer = setTimeout(() => { words = parseWords(state.words); if (morphing) settle(); idx = -1; nextWord(performance.now()); }, 800);
+  };
+  $('sens').oninput = e => { state.sens = +e.target.value; save(); };
+  $('bNext').onclick = () => nextWord(performance.now());
+  $('bHide').onclick = () => document.body.classList.add('hide');
+  $('bFull').onclick = () => { const d = document; const p = d.fullscreenElement ? d.exitFullscreen() : d.documentElement.requestFullscreen?.(); p?.catch?.(() => toast('Full screen is not allowed here.')); };
+  canvas.addEventListener('click', () => { if (document.body.classList.contains('hide')) document.body.classList.remove('hide'); else nextWord(performance.now()); });
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('hide');
+    else if (e.key === 'ArrowRight') nextWord(performance.now());
+    else if (e.key === ' ') { e.preventDefault(); if (current?.el) current.el.paused ? current.el.play() : current.el.pause(); else $('bGen').click(); }
+  });
+  const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+  addEventListener('pointermove', e => { mouse.tx = e.clientX / innerWidth * 2 - 1; mouse.ty = e.clientY / innerHeight * 2 - 1; });
+  addEventListener('resize', resize);
+
+  /* ---------- frame ---------- */
+  const look = new THREE.Vector3(0, 1.2, 0);
+  let prev = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+    const t = now / 1000;
+    analyse(now);
+    if (!morphing && now - lastSwitch > (current ? 10000 : 6000)) nextWord(now);
+    if (morphing) { T += dt / DUR; U.uT.value = Math.min(1, T); if (T >= 1) settle(); }
+    U.uTime.value = t; U.uBass.value = audio.bass; U.uMid.value = audio.mid; U.uTreble.value = audio.treble; U.uLevel.value = audio.level;
+    U.uBeatAge.value = (now - beatAt) / 1000;
+
+    mouse.x += (mouse.tx - mouse.x) * 0.025; mouse.y += (mouse.ty - mouse.y) * 0.025;
+    const port = camera.aspect < 0.9;
+    const d = port ? 30 : 19;
+    const a = (Math.sin(t * 0.05) * 0.22 + mouse.x * 0.18) * motion;
+    const el = 0.13 + (Math.sin(t * 0.037) * 0.04 - mouse.y * 0.05) * motion;
+    camera.position.set(Math.sin(a) * Math.cos(el) * d, Math.sin(el) * d, Math.cos(a) * Math.cos(el) * d);
+    camera.lookAt(look);
+    U.uFocus.value = camera.position.distanceTo(look);
+    glass.rotation.y = t * 0.05;
+    glass.scale.setScalar(4.2 * (1 + audio.bass * 0.04 * motion));
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+
+  const fontReady = document.fonts ? Promise.race([document.fonts.load('700 170px Unbounded'), new Promise(r => setTimeout(r, 2500))]) : Promise.resolve();
+  fontReady.then(() => {
+    words = parseWords(state.words);
+    drawWord(maps[0], '');
+    idx = -1;
+    setSource('idle');
+    nextWord(performance.now());
+    requestAnimationFrame(frame);
+  });
+}
+}
+</script>
+</body>
+</html>
